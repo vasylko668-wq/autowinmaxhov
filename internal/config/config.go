@@ -79,9 +79,6 @@ func Load(path string) (*Config, error) {
 }
 
 func (c *Config) validate() error {
-	if len(c.Apps) == 0 {
-		return fmt.Errorf("apps list is empty")
-	}
 	for i, app := range c.Apps {
 		if strings.TrimSpace(app.Name) == "" {
 			return fmt.Errorf("apps[%d].name is empty", i)

@@ -5,6 +5,7 @@ package daemon
 import (
 	"log"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -15,12 +16,12 @@ import (
 const (
 	retryAttempts  = 15
 	retryDelay     = 200 * time.Millisecond
-	stateReadDelay = 1 * time.Second
-	stableNeeded   = 3
-	stableWait     = 100 * time.Millisecond
-	stableMax      = 20
-	appMaxWait     = 10
-	appMaxDelay    = 80 * time.Millisecond
+	stateReadDelay = 300 * time.Millisecond
+	stableNeeded   = 2
+	stableWait     = 80 * time.Millisecond
+	stableMax      = 15
+	appMaxWait     = 8
+	appMaxDelay    = 60 * time.Millisecond
 )
 
 type handledKey struct {
@@ -29,8 +30,9 @@ type handledKey struct {
 }
 
 type Daemon struct {
-	rules []match.Rule
-	log   *log.Logger
+	rules   []match.Rule
+	log     *log.Logger
+	enabled atomic.Bool
 
 	mu       sync.Mutex
 	handled  map[handledKey]struct{}
@@ -43,12 +45,25 @@ func New(rules []match.Rule, logger *log.Logger) *Daemon {
 	if logger == nil {
 		logger = log.Default()
 	}
-	return &Daemon{
+	d := &Daemon{
 		rules:    rules,
 		log:      logger,
 		handled:  make(map[handledKey]struct{}),
 		inflight: make(map[uintptr]struct{}),
 	}
+	d.enabled.Store(true)
+	return d
+}
+
+func (d *Daemon) SetEnabled(on bool) {
+	d.enabled.Store(on)
+	if on {
+		win32.EnumWindows(enumCB)
+	}
+}
+
+func (d *Daemon) IsEnabled() bool {
+	return d.enabled.Load()
 }
 
 var (
@@ -82,8 +97,9 @@ func (d *Daemon) Run() error {
 		d.hooks = append(d.hooks, hook)
 	}
 
-	d.log.Printf("watching new windows for: %v", d.snapshotRules())
-	win32.EnumWindows(enumCB)
+	if d.IsEnabled() {
+		win32.EnumWindows(enumCB)
+	}
 
 	var msg win32.MSG
 	for {
@@ -122,15 +138,17 @@ func winEventProc(_, event, hwnd uintptr, idObject, _, _, _ uintptr) uintptr {
 	case win32.EVENT_OBJECT_DESTROY:
 		owner := win32.Owner(hwnd)
 		d.forget(hwnd)
-		if owner != 0 {
+		if owner != 0 && d.IsEnabled() {
 			go d.consider(owner)
 		}
 	case win32.EVENT_OBJECT_HIDE:
-		if owner := win32.Owner(hwnd); owner != 0 {
+		if owner := win32.Owner(hwnd); owner != 0 && d.IsEnabled() {
 			go d.consider(owner)
 		}
 	case win32.EVENT_OBJECT_SHOW, win32.EVENT_OBJECT_NAMECHANGE:
-		go d.consider(hwnd)
+		if d.IsEnabled() {
+			go d.consider(hwnd)
+		}
 	}
 	return 0
 }
@@ -139,20 +157,20 @@ func enumWindowsProc(hwnd, _ uintptr) uintptr {
 	activeLock.Lock()
 	d := active
 	activeLock.Unlock()
-	if d != nil {
+	if d != nil && d.IsEnabled() {
 		go d.consider(hwnd)
 	}
 	return 1
 }
 
 func (d *Daemon) consider(hwnd uintptr) {
-	if !d.claim(hwnd) {
+	if !d.IsEnabled() || !d.claim(hwnd) {
 		return
 	}
 	defer d.release(hwnd)
 
 	for i := 0; i < retryAttempts; i++ {
-		if d.tryMaximize(hwnd) {
+		if !d.IsEnabled() || d.tryMaximize(hwnd) {
 			return
 		}
 		time.Sleep(retryDelay)
@@ -163,6 +181,8 @@ func (d *Daemon) tryMaximize(hwnd uintptr) bool {
 	if shouldStop(hwnd) {
 		return true
 	}
+	// readyToMaximize checks IsTopLevel, !IsToolWindow, !IsDialogWindow,
+	// IsWindowVisible, IsWindowEnabled, and CanMaximize (WS_MAXIMIZEBOX).
 	if !readyToMaximize(hwnd) {
 		return false
 	}
@@ -175,13 +195,21 @@ func (d *Daemon) tryMaximize(hwnd uintptr) bool {
 
 	title := win32.GetWindowText(hwnd)
 	path := win32.ProcessImageForWindow(hwnd, pid)
-	rule, ok := match.First(d.snapshotRules(), title, path)
-	if !ok {
-		return title != ""
+
+	// If explicit rules are configured, check them; otherwise maximize all eligible windows
+	// that possess the Maximize button (WS_MAXIMIZEBOX).
+	rules := d.snapshotRules()
+	ruleName := "AutoFullScreen"
+	if len(rules) > 0 {
+		rule, ok := match.First(rules, title, path)
+		if !ok {
+			return title != ""
+		}
+		ruleName = rule.Name
 	}
 
 	time.Sleep(stateReadDelay)
-	if shouldStop(hwnd) {
+	if !d.IsEnabled() || shouldStop(hwnd) {
 		return true
 	}
 
@@ -190,8 +218,6 @@ func (d *Daemon) tryMaximize(hwnd uintptr) bool {
 		return shouldStop(hwnd)
 	}
 
-	// Last session was maximized: the app may apply SW_SHOWMAXIMIZED, then restore
-	// (login / MDI). A brief IsZoomed is not "done".
 	waitForSavedMaximize(hwnd)
 	if !readyToMaximize(hwnd) {
 		return shouldStop(hwnd)
@@ -210,7 +236,7 @@ func (d *Daemon) tryMaximize(hwnd uintptr) bool {
 
 	d.markHandled(key)
 	win32.ShowWindow(hwnd, win32.SW_MAXIMIZE)
-	d.log.Printf("maximized app=%s hwnd=%#x pid=%d title=%q exe=%s", rule.Name, hwnd, pid, title, path)
+	d.log.Printf("maximized rule=%s hwnd=%#x pid=%d title=%q exe=%s", ruleName, hwnd, pid, title, path)
 	return true
 }
 
@@ -228,10 +254,7 @@ func readyToMaximize(hwnd uintptr) bool {
 func waitForSavedMaximize(hwnd uintptr) {
 	sawPlacement := false
 	for i := 0; i < appMaxWait; i++ {
-		if !win32.IsWindow(hwnd) {
-			return
-		}
-		if win32.IsZoomed(hwnd) {
+		if !win32.IsWindow(hwnd) || win32.IsZoomed(hwnd) {
 			return
 		}
 		if win32.PlacementMaximized(hwnd) {
@@ -280,8 +303,9 @@ func (d *Daemon) SetRules(rules []match.Rule) {
 	d.handled = make(map[handledKey]struct{})
 	d.inflight = make(map[uintptr]struct{})
 	d.mu.Unlock()
-	d.log.Printf("reloaded rules: %v", rules)
-	win32.EnumWindows(enumCB)
+	if d.IsEnabled() {
+		win32.EnumWindows(enumCB)
+	}
 }
 
 func (d *Daemon) snapshotRules() []match.Rule {

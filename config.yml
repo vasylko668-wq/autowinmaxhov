@@ -1,6 +1,1 @@
-apps:
-  - name: "MetaTrader"
-    match:
-      condition: "OR"
-      title: "MetaTrader"
-      process: "*terminal*.exe"
+apps: []

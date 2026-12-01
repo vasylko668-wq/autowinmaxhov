@@ -20,9 +20,10 @@ import (
 	"winmax/internal/daemon"
 	"winmax/internal/ipc"
 	"winmax/internal/singleinstance"
+	"winmax/internal/tray"
 	"winmax/internal/win32"
 	"winmax/internal/winsvc"
-)
+	)
 
 func main() {
 	inService, err := svc.IsWindowsService()
@@ -47,9 +48,11 @@ func run(args []string) error {
 	}
 
 	switch cmd {
-	case "help", "-h", "--help", "":
-		printUsage()
-		return nil
+	case "help", "-h", "--help":
+        printUsage()
+        return nil
+case "", "tray":
+        return runWatcher(false, "")
 	case "install":
 		return install()
 	case "uninstall":
@@ -157,6 +160,13 @@ func runWatcher(foreground bool, explicitConfig string) error {
 		return err
 	}
 	defer stopReload()
+
+	trayCtrl, err := tray.Setup(d)
+	if err != nil {
+		writeWorkerError(err)
+		return err
+	}
+	defer trayCtrl.Close()
 
 	tid := windows.GetCurrentThreadId()
 	go quitOnSignal(tid)
